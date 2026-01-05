@@ -3,6 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "python-dotenv",
+#     "anthropic",
 # ]
 # ///
 
@@ -10,10 +11,8 @@ import argparse
 import json
 import os
 import sys
-import random
 import subprocess
 from pathlib import Path
-from datetime import datetime
 
 try:
     from dotenv import load_dotenv
@@ -22,39 +21,24 @@ except ImportError:
     pass  # dotenv is optional
 
 
-def get_completion_messages():
-    """Return list of friendly completion messages."""
-    return [
-        "Work complete!",
-        "All done!",
-        "Task finished!",
-        "Job complete!",
-        "Ready for next task!"
-    ]
-
-
 def get_tts_script_path():
     """
     Determine which TTS script to use based on available API keys.
     Priority order: ElevenLabs > OpenAI > pyttsx3
     """
-    # Get current script directory and construct utils/tts path
     script_dir = Path(__file__).parent
     tts_dir = script_dir / "utils" / "tts"
 
-    # Check for ElevenLabs API key (highest priority)
     if os.getenv('ELEVENLABS_API_KEY'):
         elevenlabs_script = tts_dir / "elevenlabs_tts.py"
         if elevenlabs_script.exists():
             return str(elevenlabs_script)
 
-    # Check for OpenAI API key
     if os.getenv('OPENAI_API_KEY'):
         openai_script = tts_dir / "openai_tts.py"
         if openai_script.exists():
             return str(openai_script)
 
-    # Fall back to pyttsx3 (no API key required)
     pyttsx3_script = tts_dir / "pyttsx3_tts.py"
     if pyttsx3_script.exists():
         return str(pyttsx3_script)
@@ -62,95 +46,96 @@ def get_tts_script_path():
     return None
 
 
-def get_llm_completion_message():
+def summarize_session_with_haiku(transcript_path: str) -> str:
     """
-    Generate completion message using available LLM services.
-    Priority order: OpenAI > Anthropic > Ollama > fallback to random message
-    
-    Returns:
-        str: Generated or fallback completion message
-    """
-    # Get current script directory and construct utils/llm path
-    script_dir = Path(__file__).parent
-    llm_dir = script_dir / "utils" / "llm"
-    
-    # Try OpenAI first (highest priority)
-    if os.getenv('OPENAI_API_KEY'):
-        oai_script = llm_dir / "oai.py"
-        if oai_script.exists():
-            try:
-                result = subprocess.run([
-                    "uv", "run", str(oai_script), "--completion"
-                ], 
-                capture_output=True,
-                text=True,
-                timeout=10
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except (subprocess.TimeoutExpired, subprocess.SubprocessError):
-                pass
-    
-    # Try Anthropic second
-    if os.getenv('ANTHROPIC_API_KEY'):
-        anth_script = llm_dir / "anth.py"
-        if anth_script.exists():
-            try:
-                result = subprocess.run([
-                    "uv", "run", str(anth_script), "--completion"
-                ], 
-                capture_output=True,
-                text=True,
-                timeout=10
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    return result.stdout.strip()
-            except (subprocess.TimeoutExpired, subprocess.SubprocessError):
-                pass
-    
-    # Try Ollama third (local LLM)
-    ollama_script = llm_dir / "ollama.py"
-    if ollama_script.exists():
-        try:
-            result = subprocess.run([
-                "uv", "run", str(ollama_script), "--completion"
-            ], 
-            capture_output=True,
-            text=True,
-            timeout=10
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError):
-            pass
-    
-    # Fallback to random predefined message
-    messages = get_completion_messages()
-    return random.choice(messages)
+    Read session transcript and generate a spoken summary using Claude Haiku.
 
-def announce_completion():
-    """Announce completion using the best available TTS service."""
+    Args:
+        transcript_path: Path to the .jsonl transcript file
+
+    Returns:
+        str: A brief, speakable summary of what was accomplished
+    """
+    api_key = os.getenv('ANTHROPIC_API_KEY')
+    if not api_key:
+        return "Session complete."
+
+    # Read transcript
+    transcript_content = []
+    try:
+        with open(transcript_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        entry = json.loads(line)
+                        # Extract relevant content from transcript
+                        if entry.get('type') == 'user':
+                            transcript_content.append(f"User: {entry.get('message', {}).get('content', '')[:500]}")
+                        elif entry.get('type') == 'assistant':
+                            msg = entry.get('message', {})
+                            if isinstance(msg, dict):
+                                content = msg.get('content', [])
+                                if isinstance(content, list):
+                                    for block in content[:3]:  # Limit blocks
+                                        if isinstance(block, dict) and block.get('type') == 'text':
+                                            transcript_content.append(f"Assistant: {block.get('text', '')[:300]}")
+                    except json.JSONDecodeError:
+                        pass
+    except Exception:
+        return "Session complete."
+
+    if not transcript_content:
+        return "Session complete."
+
+    # Limit transcript to last ~2000 chars for Haiku
+    transcript_text = "\n".join(transcript_content[-20:])[-2000:]
+
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=api_key)
+
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=100,
+            messages=[{
+                "role": "user",
+                "content": f"""Based on this session transcript, generate a brief 1-2 sentence spoken summary of what was accomplished.
+Speak directly as if announcing completion to the user. Be concise and natural.
+Examples: "I've updated the TTS configuration to use ElevenLabs with the Bella voice." or "Fixed the authentication bug and added tests."
+
+Transcript:
+{transcript_text}
+
+Summary (1-2 sentences, spoken naturally):"""
+            }]
+        )
+
+        return response.content[0].text.strip()
+    except Exception:
+        return "Session complete."
+
+
+def announce_completion(transcript_path: str = None):
+    """Announce completion using TTS with session-specific summary."""
     try:
         tts_script = get_tts_script_path()
         if not tts_script:
-            return  # No TTS scripts available
-        
-        # Get completion message (LLM-generated or fallback)
-        completion_message = get_llm_completion_message()
-        
-        # Call the TTS script with the completion message
-        subprocess.run([
-            "uv", "run", tts_script, completion_message
-        ], 
-        capture_output=True,  # Suppress output
-        timeout=10  # 10-second timeout
+            return
+
+        # Generate session-specific summary using Haiku
+        if transcript_path and os.path.exists(transcript_path):
+            completion_message = summarize_session_with_haiku(transcript_path)
+        else:
+            completion_message = "Session complete."
+
+        subprocess.run(
+            ["uv", "run", tts_script, completion_message],
+            capture_output=True,
+            timeout=15
         )
-        
-    except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
-        # Fail silently if TTS encounters issues
-        pass
+
     except Exception:
-        # Fail silently for any other errors
         pass
 
 
@@ -216,7 +201,8 @@ def main():
 
         # Announce completion via TTS (only if --notify flag is set)
         if args.notify:
-            announce_completion()
+            transcript_path = input_data.get('transcript_path')
+            announce_completion(transcript_path)
 
         sys.exit(0)
 
